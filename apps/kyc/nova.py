@@ -5,19 +5,20 @@ Configuration (.env) :
   NOVA_KYC_KEY     clé API envoyée dans l'en-tête Secure-Nova-Key
   NOVA_KYC_TENANT  identifiant du tenant (défaut : trackpay)
 
-Tant que NOVA_KYC_KEY est vide, `is_available()` renvoie False et l'app
-garde l'ancien parcours KYC : il suffit d'ajouter la clé et de redémarrer.
+Parcours recommandé par l'équipe NovaKYC :
+  1. /api/kyc/document/verify    carte en base64 (préfixe data:image/...;base64, requis)
+  2. /api/kyc/liveness/session   → /liveness/stream (images caméra) → /liveness/finalize
+  3. /api/kyc/verify             carte + selfie final (multipart) → allow / deny
 """
 import base64
 import logging
-import uuid
 
 import requests
 from decouple import config
 
 logger = logging.getLogger(__name__)
 
-LIVENESS_MIN = 0.60  # seuil documenté par NovaKYC
+LIVENESS_CHALLENGES = ['blink', 'look_left', 'look_right']
 
 
 class NovaUnavailable(Exception):
@@ -47,21 +48,21 @@ def is_available():
     return bool(_key())
 
 
-def _post(path, payload, timeout=60):
+def _request(path, *, json=None, files=None, timeout=60):
     if not is_available():
         raise NovaUnavailable('NOVA_KYC_KEY non configurée')
     try:
         resp = requests.post(
-            f'{_url()}{path}',
-            json=payload,
-            headers={'Secure-Nova-Key': _key()},
-            timeout=timeout,
+            f'{_url()}{path}', json=json, files=files,
+            headers={'Secure-Nova-Key': _key()}, timeout=timeout,
         )
     except requests.RequestException as exc:
         raise NovaUnavailable(str(exc)) from exc
     if resp.status_code in (401, 403):
         logger.error('NovaKYC refuse la clé API (%s)', resp.status_code)
         raise NovaUnavailable('Clé NovaKYC refusée')
+    if resp.status_code == 503:
+        raise NovaUnavailable('NovaKYC 503')
     if resp.status_code >= 400:
         try:
             detail = resp.json().get('detail', resp.text)
@@ -71,71 +72,57 @@ def _post(path, payload, timeout=60):
     return resp.json()
 
 
+def _post(path, payload, timeout=60):
+    return _request(path, json=payload, timeout=timeout)
+
+
 def b64(django_file):
     django_file.seek(0)
     return base64.b64encode(django_file.read()).decode()
 
 
-def full_verification(document_b64, selfie_b64, face_b64=None, client_ip=''):
-    """Parcours complet : document → visage + vivacité → risque → décision.
-    Retourne un dict prêt pour l'app."""
-    t = tenant()
-    session_id = f'trackpay-{uuid.uuid4().hex[:12]}'
+def data_uri(django_file):
+    mime = getattr(django_file, 'content_type', '') or 'image/jpeg'
+    if not mime.startswith('image/'):
+        mime = 'image/jpeg'
+    return f'data:{mime};base64,{b64(django_file)}'
 
-    doc = _post('/api/kyc/document/verify', {
-        'document_image': document_b64, 'tenant_id': t,
-    })
-    try:
-        face = _post('/api/kyc/face/verify', {
-            'document_image': face_b64 or document_b64,
-            'selfie_image': selfie_b64,
-            'perform_liveness': True,
-            'tenant_id': t,
-        })
-        face_detected = True
-    except NovaError as exc:
-        # NovaKYC répond 500 quand aucun visage n'est détecté (carte ou selfie).
-        logger.warning('NovaKYC face/verify : %s', exc)
-        face = {'verified': False, 'similarity': 0, 'liveness_score': 0}
-        face_detected = False
-    try:
-        risk = _post('/api/kyc/risk/score', {
-            'tenant_id': t,
-            'session_id': session_id,
-            'data': {'device': 'mobile', 'ip': client_ip},
-        })
-    except NovaError:
-        risk = {'risk_level': 'MEDIUM', 'risk_score': None, 'factors': []}
 
-    liveness_score = float(face.get('liveness_score') or 0)
-    decision = _post('/api/kyc/kyc/complete', {
-        'tenant_id': t,
-        'session_id': session_id,
-        'document_data': {
-            'valid': bool(doc.get('valid')),
-            'issues': doc.get('issues') or [],
-            'risk_level': risk.get('risk_level'),
-        },
-        'face_data': {
-            'verified': bool(face.get('verified')),
-            'similarity': float(face.get('similarity') or 0),
-            'liveness_passed': liveness_score >= LIVENESS_MIN,
-            'liveness_score': liveness_score,
-        },
+# ── 1. Document ────────────────────────────────────────────────────────
+def verify_document(document_file):
+    return _post('/api/kyc/document/verify', {
+        'document_image': data_uri(document_file),
+        'tenant_id': tenant(),
+    }, timeout=120)
+
+
+# ── 2. Vivacité (liveness active) ─────────────────────────────────────
+def liveness_session(challenges=None, timeout_seconds=120):
+    return _post('/api/kyc/liveness/session', {
+        'tenant_id': tenant(),
+        'challenges': challenges or LIVENESS_CHALLENGES,
+        'timeout_seconds': timeout_seconds,
     })
 
-    reasons = list(decision.get('rejection_reasons') or [])
-    if not face_detected and 'FACE_NOT_DETECTED' not in reasons:
-        reasons.insert(0, 'FACE_NOT_DETECTED')
 
-    return {
-        'kyc_passed': bool(decision.get('kyc_passed')) and face_detected,
-        'status': decision.get('status', 'REJECTED') if face_detected else 'REJECTED',
-        'rejection_reasons': reasons,
-        'similarity': float(face.get('similarity') or 0),
-        'liveness_score': liveness_score,
-        'document_valid': bool(doc.get('valid')),
-        'document_issues': doc.get('issues') or [],
-        'risk_level': risk.get('risk_level'),
-        'session_id': session_id,
-    }
+def liveness_stream(session_id, token, frame_b64):
+    return _post('/api/kyc/liveness/stream', {
+        'session_id': session_id, 'token': token, 'frame_base64': frame_b64,
+    }, timeout=30)
+
+
+def liveness_finalize(session_id, token, image_b64=None):
+    payload = {'session_id': session_id, 'token': token}
+    if image_b64:
+        payload['image_base64'] = image_b64
+    return _post('/api/kyc/liveness/finalize', payload, timeout=90)
+
+
+# ── 3. Décision : carte vs selfie ─────────────────────────────────────
+def verify_identity(document_file, selfie_file):
+    document_file.seek(0)
+    selfie_file.seek(0)
+    return _request('/api/kyc/verify', files={
+        'image1': ('document.jpg', document_file.read(), 'image/jpeg'),
+        'image2': ('selfie.jpg', selfie_file.read(), 'image/jpeg'),
+    }, timeout=150)

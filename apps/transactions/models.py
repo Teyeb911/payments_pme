@@ -78,3 +78,55 @@ class Transaction(TimeStampedModel):
     @property
     def is_annulable(self) -> bool:
         return self.statut == self.Statut.PENDING
+
+
+class FraudAlert(models.Model):
+    """Étape 5 — chaque décision « suspecte » du modèle + l'étiquette humaine.
+
+    payload = exactement ce qui a été envoyé au service de scoring : on pourra
+    recalculer les features avec le même code et ré-entraîner le modèle.
+    """
+
+    class Outcome(models.TextChoices):
+        BLOCKED   = 'blocked',   'Bloqué'
+        PENDING   = 'pending',   'Confirmation demandée'
+        CONFIRMED = 'confirmed', 'Confirmé par le commerçant'
+        REPORTED  = 'reported',  'Fraude non détectée signalée'
+
+    class Label(models.TextChoices):
+        UNKNOWN = '',      'À vérifier'
+        FRAUD   = 'fraud', 'Fraude'
+        LEGIT   = 'legit', 'Légitime'
+
+    expediteur = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                                   related_name='fraud_alerts')
+    recepteur = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                  null=True, related_name='+')
+    transaction = models.OneToOneField(Transaction, on_delete=models.SET_NULL, null=True,
+                                       blank=True, related_name='fraud_alert')
+    montant = models.DecimalField(max_digits=15, decimal_places=2)
+    score = models.FloatField()
+    decision = models.CharField(max_length=10, db_index=True)
+    reasons = models.JSONField(default=list, blank=True)
+    payload = models.JSONField(default=dict)
+    model_version = models.CharField(max_length=40, blank=True)
+    outcome = models.CharField(max_length=10, choices=Outcome.choices, db_index=True)
+    label = models.CharField(max_length=5, choices=Label.choices, default='', blank=True,
+                             db_index=True)
+    labeled_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                   null=True, blank=True, related_name='+')
+    labeled_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = 'fraud_alerts'
+        ordering = ['-created_at']
+        verbose_name = 'Alerte fraude'
+
+    def __str__(self) -> str:
+        return f'{self.decision} {self.montant} MRU ({self.score:.2f}) — {self.get_label_display()}'
+
+    def set_label(self, label, user):
+        from django.utils import timezone
+        self.label, self.labeled_by, self.labeled_at = label, user, timezone.now()
+        self.save(update_fields=['label', 'labeled_by', 'labeled_at'])

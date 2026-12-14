@@ -17,6 +17,7 @@ from .serializers import (
     TransfertInterneSerializer,
 )
 from .services import TransfertService
+from . import fraud
 
 
 class HistoriqueView(generics.ListAPIView):
@@ -62,11 +63,33 @@ class TransfertInterneView(APIView):
         )
         serializer.is_valid(raise_exception=True)
 
+        # 🛡️ Contrôle anti-fraude AVANT tout mouvement d'argent (fail-open).
+        recepteur = serializer.get_recepteur()
+        montant = serializer.validated_data['montant']
+        verdict = fraud.check(request.user, recepteur, montant)
+        confirmed = str(request.data.get('fraud_confirmed', '')).lower() in ('true', '1')
+        if verdict and verdict.get('decision') == 'block':
+            fraud.record(request.user, recepteur, montant, verdict, 'blocked')
+            return Response(
+                {'success': False, 'code': 'FRAUD_BLOCKED',
+                 'message': 'Virement bloqué par sécurité. Contactez le support si c\'est une erreur.',
+                 'reasons': verdict.get('reasons', [])},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if verdict and verdict.get('decision') == 'confirm' and not confirmed:
+            fraud.record(request.user, recepteur, montant, verdict, 'pending')
+            return Response(
+                {'success': False, 'code': 'FRAUD_CONFIRM',
+                 'message': 'Ce virement est inhabituel. Confirmez-vous l\'opération ?',
+                 'reasons': verdict.get('reasons', [])},
+                status=status.HTTP_409_CONFLICT,
+            )
+
         try:
             transaction = TransfertService.executer(
                 expediteur  = request.user,
-                recepteur   = serializer.get_recepteur(),
-                montant     = serializer.validated_data['montant'],
+                recepteur   = recepteur,
+                montant     = montant,
                 description = serializer.validated_data.get('description', ''),
             )
         except (ValueError, ValidationError) as e:
@@ -79,6 +102,10 @@ class TransfertInterneView(APIView):
                 {'success': False, 'message': f'Erreur inattendue: {str(e)}'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+        if verdict and verdict.get('decision') == 'confirm':
+            # Le commerçant a confirmé : à vérifier par l'admin (vraie fraude ?)
+            fraud.record(request.user, recepteur, montant, verdict, 'confirmed', transaction)
 
         return Response(
             success_response(
